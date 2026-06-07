@@ -1,0 +1,162 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  Infraestrutura do pipeline ETL: S3 buckets, IAM Role para o Glue,
+  Glue Database, e Glue Jobs (extract + transform).
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: data-pipeline
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, staging, prod]
+  RedshiftClusterEndpoint:
+    Type: String
+    Description: "Endpoint do cluster Redshift (host:port/database)"
+
+# ── S3 Buckets ────────────────────────────────────────────────────────────────
+Resources:
+
+  RawBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub "${ProjectName}-${Environment}-raw"
+      VersioningConfiguration:
+        Status: Enabled
+      LifecycleConfiguration:
+        Rules:
+          - Id: expire-raw-after-90-days
+            Status: Enabled
+            ExpirationInDays: 90
+
+  ProcessedBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub "${ProjectName}-${Environment}-processed"
+      VersioningConfiguration:
+        Status: Enabled
+
+  GlueTempBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub "${ProjectName}-${Environment}-glue-temp"
+
+  ScriptsBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub "${ProjectName}-${Environment}-scripts"
+
+# ── IAM Role para o Glue ──────────────────────────────────────────────────────
+
+  GlueJobRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${ProjectName}-${Environment}-glue-role"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: glue.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSGlueServiceRole
+      Policies:
+        - PolicyName: GlueS3Access
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:PutObject
+                  - s3:DeleteObject
+                  - s3:ListBucket
+                Resource:
+                  - !Sub "arn:aws:s3:::${ProjectName}-${Environment}-*"
+                  - !Sub "arn:aws:s3:::${ProjectName}-${Environment}-*/*"
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogGroup
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: "arn:aws:logs:*:*:/aws-glue/*"
+
+# ── Glue Database ─────────────────────────────────────────────────────────────
+
+  GlueDatabase:
+    Type: AWS::Glue::Database
+    Properties:
+      CatalogId: !Ref AWS::AccountId
+      DatabaseInput:
+        Name: !Sub "${ProjectName}_${Environment}"
+        Description: "Banco de dados do pipeline ETL"
+
+# ── Glue Job: Extract ─────────────────────────────────────────────────────────
+
+  GlueJobExtract:
+    Type: AWS::Glue::Job
+    Properties:
+      Name: !Sub "${ProjectName}-${Environment}-extract-raw"
+      Role: !GetAtt GlueJobRole.Arn
+      GlueVersion: "4.0"
+      WorkerType: G.1X
+      NumberOfWorkers: 2
+      Timeout: 60
+      Command:
+        Name: glueetl
+        ScriptLocation: !Sub "s3://${ScriptsBucket}/glue_jobs/extract_raw.py"
+        PythonVersion: "3"
+      DefaultArguments:
+        "--job-language": python
+        "--job-bookmark-option": job-bookmark-enable
+        "--DATABASE_NAME": !Sub "${ProjectName}_${Environment}"
+        "--TABLE_NAME": orders_source
+        "--RAW_PATH": !Sub "s3://${RawBucket}/"
+        "--TempDir": !Sub "s3://${GlueTempBucket}/temp/"
+        "--enable-metrics": "true"
+        "--enable-continuous-cloudwatch-log": "true"
+
+# ── Glue Job: Transform & Load ────────────────────────────────────────────────
+
+  GlueJobTransform:
+    Type: AWS::Glue::Job
+    Properties:
+      Name: !Sub "${ProjectName}-${Environment}-transform-load"
+      Role: !GetAtt GlueJobRole.Arn
+      GlueVersion: "4.0"
+      WorkerType: G.2X
+      NumberOfWorkers: 4
+      Timeout: 120
+      Command:
+        Name: glueetl
+        ScriptLocation: !Sub "s3://${ScriptsBucket}/glue_jobs/transform_load.py"
+        PythonVersion: "3"
+      DefaultArguments:
+        "--job-language": python
+        "--RAW_PATH": !Sub "s3://${RawBucket}/"
+        "--PROCESSED_PATH": !Sub "s3://${ProcessedBucket}/"
+        "--REDSHIFT_DB": pipeline_db
+        "--REDSHIFT_TABLE": pipeline.orders
+        "--REDSHIFT_CONN": redshift-connection
+        "--TempDir": !Sub "s3://${GlueTempBucket}/temp/"
+        "--enable-metrics": "true"
+        "--enable-continuous-cloudwatch-log": "true"
+        "--extra-py-files": !Sub "s3://${ScriptsBucket}/glue_jobs/utils.zip"
+
+# ── Outputs ───────────────────────────────────────────────────────────────────
+
+Outputs:
+  RawBucketName:
+    Value: !Ref RawBucket
+    Export:
+      Name: !Sub "${ProjectName}-${Environment}-raw-bucket"
+  ProcessedBucketName:
+    Value: !Ref ProcessedBucket
+    Export:
+      Name: !Sub "${ProjectName}-${Environment}-processed-bucket"
+  GlueRoleArn:
+    Value: !GetAtt GlueJobRole.Arn
+    Export:
+      Name: !Sub "${ProjectName}-${Environment}-glue-role-arn"
